@@ -27,6 +27,8 @@ namespace TVHeadEnd
     /// </remarks>
     public sealed class ImageCache : IDisposable
     {
+        private const int MaxImageBytes = 10 * 1024 * 1024;
+
         private static readonly TimeSpan _maxAge = TimeSpan.FromHours(20);
         private static readonly TimeSpan _requestTimeout = TimeSpan.FromSeconds(15);
 
@@ -102,21 +104,18 @@ namespace TVHeadEnd
             return Convert.ToHexString(SHA256.HashData(data))[..length].ToLowerInvariant();
         }
 
-        private static string ExtensionFor(string? mediaType, byte[] data)
+        /// <summary>
+        /// Picks the file extension from the image data itself.
+        /// </summary>
+        /// <remarks>
+        /// Only raster formats recognised by their magic bytes are accepted, whatever the server
+        /// claims in Content-Type: the files are served from Jellyfin's origin, so an SVG (which can
+        /// carry script) or a mislabelled HTML page must never be stored.
+        /// </remarks>
+        private static string ExtensionFor(byte[] data)
         {
-            switch (mediaType?.ToLowerInvariant())
-            {
-                case "image/png": return ".png";
-                case "image/jpeg":
-                case "image/jpg": return ".jpg";
-                case "image/gif": return ".gif";
-                case "image/webp": return ".webp";
-                case "image/svg+xml": return ".svg";
-                case "image/bmp": return ".bmp";
-            }
-
-            // TVHeadend may answer with a generic type, so fall back to the magic bytes.
-            if (data.Length >= 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47)
+            if (data.Length >= 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
+                && data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A)
             {
                 return ".png";
             }
@@ -126,14 +125,20 @@ namespace TVHeadEnd
                 return ".jpg";
             }
 
-            if (data.Length >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F')
+            if (data.Length >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8')
             {
                 return ".gif";
             }
 
-            if (data.Length >= 12 && data[0] == 'R' && data[1] == 'I' && data[8] == 'W' && data[9] == 'E')
+            if (data.Length >= 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
+                && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P')
             {
                 return ".webp";
+            }
+
+            if (data.Length >= 14 && data[0] == 'B' && data[1] == 'M')
+            {
+                return ".bmp";
             }
 
             return string.Empty;
@@ -159,10 +164,15 @@ namespace TVHeadEnd
                 // No Credentials on the handler: its Digest support cannot parse TVHeadend's
                 // challenge, so SendAuthenticatedAsync answers 401 responses itself.
                 _client ??= new HttpClient(
-                    _testHandler ?? new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(10) },
+                    _testHandler ?? new SocketsHttpHandler
+                    {
+                        ConnectTimeout = TimeSpan.FromSeconds(10),
+                        AllowAutoRedirect = false,
+                    },
                     _testHandler is null)
                 {
-                    Timeout = _requestTimeout
+                    Timeout = _requestTimeout,
+                    MaxResponseContentBufferSize = MaxImageBytes
                 };
                 return _client;
             }
@@ -211,7 +221,7 @@ namespace TVHeadEnd
                 }
 
                 byte[] data = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
-                string extension = ExtensionFor(response.Content.Headers.ContentType?.MediaType, data);
+                string extension = ExtensionFor(data);
                 if (data.Length == 0 || extension.Length == 0)
                 {
                     _logger.LogWarning(

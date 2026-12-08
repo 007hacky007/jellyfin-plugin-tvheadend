@@ -105,6 +105,12 @@ public sealed class ImageCacheTests : IDisposable
         var path = await cache.GetLocalPathAsync(new Uri("http://tvh:9981/imagecache/1"), new NetworkCredential("u", "p"), CancellationToken.None);
         Assert.EndsWith(".png", path, StringComparison.Ordinal);
 
+        using var svg = new ImageCache(NullLogger<ImageCache>.Instance, _directory, new StubHandler("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"u8.ToArray(), "image/svg+xml"));
+        Assert.Null(await svg.GetLocalPathAsync(new Uri("http://tvh:9981/imagecache/3"), new NetworkCredential("u", "p"), CancellationToken.None));
+
+        using var mislabelled = new ImageCache(NullLogger<ImageCache>.Instance, _directory, new StubHandler("<html>"u8.ToArray(), "image/png"));
+        Assert.Null(await mislabelled.GetLocalPathAsync(new Uri("http://tvh:9981/imagecache/4"), new NetworkCredential("u", "p"), CancellationToken.None));
+
         using var html = new ImageCache(NullLogger<ImageCache>.Instance, _directory, new StubHandler("<html>"u8.ToArray(), "text/html"));
         Assert.Null(await html.GetLocalPathAsync(new Uri("http://tvh:9981/imagecache/2"), new NetworkCredential("u", "p"), CancellationToken.None));
     }
@@ -112,7 +118,7 @@ public sealed class ImageCacheTests : IDisposable
     [Theory]
     [InlineData("imagecache/67", "http://tvh.local:9981/tvh/imagecache/67")]
     [InlineData("/imagecache/67", "http://tvh.local:9981/tvh/imagecache/67")]
-    [InlineData("http://user:pass@tvh.local:9981/imagecache/67", "http://tvh.local:9981/imagecache/67")]
+    [InlineData("http://user:pass@tvh.local:9981/tvh/imagecache/67", "http://tvh.local:9981/tvh/imagecache/67")]
     public void ServerImagesResolveToTheServerWithoutCredentials(string image, string expected)
     {
         using var handler = ConfiguredHandler();
@@ -126,6 +132,12 @@ public sealed class ImageCacheTests : IDisposable
     [InlineData("")]
     [InlineData("https://logos.example.com/ct1.png")]
     [InlineData("http://tvh.local:8080/imagecache/67")]
+    [InlineData("api/dvr/entry/remove?uuid=1")]
+    [InlineData("/api/serverinfo")]
+    [InlineData("imagecache/67?x=1")]
+    [InlineData("imagecache/../api/serverinfo")]
+    [InlineData("http://tvh.local:9981/api/serverinfo")]
+    [InlineData("http://tvh.local:9981/tvh/imagecache/abc")]
     public void OtherImagesAreNotServerImages(string? image)
     {
         using var handler = ConfiguredHandler();

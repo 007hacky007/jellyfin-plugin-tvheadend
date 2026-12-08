@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -363,14 +364,38 @@ namespace TVHeadEnd
 
                     // Drop any user:password the server or an older plugin version put in.
                     uri = new UriBuilder(absolute) { UserName = string.Empty, Password = string.Empty }.Uri;
-                    return true;
                 }
-
-                return Uri.TryCreate(
+                else if (!Uri.TryCreate(
                     "http://" + _tvhServerName + ":" + _httpPort + _webRoot + "/" + image.TrimStart('/'),
                     UriKind.Absolute,
-                    out uri);
+                    out uri))
+                {
+                    return false;
+                }
+
+                // The credentials go only to TVHeadend's imagecache: image references come from
+                // EPG data, and anything else on the server (the API) must not be requested with them.
+                if (!IsImageCachePath(uri, _webRoot))
+                {
+                    uri = null;
+                    return false;
+                }
+
+                return true;
             }
+        }
+
+        private static bool IsImageCachePath(Uri uri, string webRoot)
+        {
+            const string Prefix = "/imagecache/";
+            string path = uri.AbsolutePath;
+            if (uri.Query.Length > 0 || !path.StartsWith(webRoot + Prefix, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            string id = path[(webRoot.Length + Prefix.Length)..];
+            return id.Length > 0 && id.All(char.IsAsciiDigit);
         }
 
         /// <summary>
