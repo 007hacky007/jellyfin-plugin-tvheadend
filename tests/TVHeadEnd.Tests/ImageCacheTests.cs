@@ -29,7 +29,7 @@ public sealed class ImageCacheTests : IDisposable
     public async Task DownloadsWithDigestAuthentication()
     {
         using var server = new DigestServer("user", "secret", Png);
-        using var cache = new ImageCache(NullLogger<ImageCache>.Instance, _directory, null);
+        using var cache = new ImageCache(NullLogger<ImageCache>.Instance, _directory, new SocketsHttpHandler());
 
         var path = await cache.GetLocalPathAsync(new Uri($"http://127.0.0.1:{server.Port}/imagecache/5"), new NetworkCredential("user", "secret"), CancellationToken.None);
 
@@ -43,7 +43,7 @@ public sealed class ImageCacheTests : IDisposable
     public async Task WrongPasswordYieldsNoImage()
     {
         using var server = new DigestServer("user", "secret", Png);
-        using var cache = new ImageCache(NullLogger<ImageCache>.Instance, _directory, null);
+        using var cache = new ImageCache(NullLogger<ImageCache>.Instance, _directory, new SocketsHttpHandler());
 
         var path = await cache.GetLocalPathAsync(new Uri($"http://127.0.0.1:{server.Port}/imagecache/5"), new NetworkCredential("user", "wrong"), CancellationToken.None);
 
@@ -52,17 +52,15 @@ public sealed class ImageCacheTests : IDisposable
     }
 
     [Fact]
-    public async Task FreshCopyIsReusedWithoutRequest()
+    public async Task AnswersBasicChallenge()
     {
-        var handler = new StubHandler(Png, "image/png");
+        var handler = new StubHandler(Png, "image/png") { BasicCredentials = "user:secret" };
         using var cache = new ImageCache(NullLogger<ImageCache>.Instance, _directory, handler);
-        var uri = new Uri("http://tvh:9981/imagecache/1");
 
-        var first = await cache.GetLocalPathAsync(uri, new NetworkCredential("u", "p"), CancellationToken.None);
-        var second = await cache.GetLocalPathAsync(uri, new NetworkCredential("u", "p"), CancellationToken.None);
+        var path = await cache.GetLocalPathAsync(new Uri("http://tvh:9981/imagecache/1"), new NetworkCredential("user", "secret"), CancellationToken.None);
 
-        Assert.Equal(first, second);
-        Assert.Equal(1, handler.Requests);
+        Assert.NotNull(path);
+        Assert.Equal(2, handler.Requests);
     }
 
     [Fact]
@@ -72,7 +70,6 @@ public sealed class ImageCacheTests : IDisposable
         using var cache = new ImageCache(NullLogger<ImageCache>.Instance, _directory, handler);
         var uri = new Uri("http://tvh:9981/imagecache/1");
         var first = await cache.GetLocalPathAsync(uri, new NetworkCredential("u", "p"), CancellationToken.None);
-        File.SetLastWriteTimeUtc(first!, DateTime.UtcNow.AddDays(-2));
 
         handler.Body = OtherPng;
         var second = await cache.GetLocalPathAsync(uri, new NetworkCredential("u", "p"), CancellationToken.None);
@@ -89,7 +86,6 @@ public sealed class ImageCacheTests : IDisposable
         using var cache = new ImageCache(NullLogger<ImageCache>.Instance, _directory, handler);
         var uri = new Uri("http://tvh:9981/imagecache/1");
         var first = await cache.GetLocalPathAsync(uri, new NetworkCredential("u", "p"), CancellationToken.None);
-        File.SetLastWriteTimeUtc(first!, DateTime.UtcNow.AddDays(-2));
 
         handler.Status = HttpStatusCode.ServiceUnavailable;
         var second = await cache.GetLocalPathAsync(uri, new NetworkCredential("u", "p"), CancellationToken.None);
@@ -178,9 +174,18 @@ public sealed class ImageCacheTests : IDisposable
 
         public int Requests { get; private set; }
 
+        public string? BasicCredentials { get; init; }
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Requests++;
+            if (BasicCredentials != null && request.Headers.Authorization?.Parameter != Convert.ToBase64String(Encoding.UTF8.GetBytes(BasicCredentials)))
+            {
+                var challenge = new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                challenge.Headers.WwwAuthenticate.ParseAdd("Basic realm=\"tvheadend\"");
+                return Task.FromResult(challenge);
+            }
+
             var response = new HttpResponseMessage(Status) { Content = new ByteArrayContent(Body) };
             response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(type);
             return Task.FromResult(response);

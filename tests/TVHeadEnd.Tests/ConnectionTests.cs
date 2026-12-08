@@ -550,7 +550,7 @@ public class ConnectionTests
             .MakeGenericMethod(typeof(ChannelInfo)).Invoke(handler, [build, token])!;
     }
 
-    private static ImageCache NewImageCache() => new(NullLogger<ImageCache>.Instance, Path.Combine(Path.GetTempPath(), "tvh-image-tests-" + Guid.NewGuid().ToString("N")), null);
+    private static ImageCache NewImageCache() => new(NullLogger<ImageCache>.Instance, Path.Combine(Path.GetTempPath(), "tvh-image-tests-" + Guid.NewGuid().ToString("N")), new SocketsHttpHandler());
 
     private static HTSConnectionAsync NewConnection() => new(new Listener(), "test", "1", NullLoggerFactory.Instance);
 

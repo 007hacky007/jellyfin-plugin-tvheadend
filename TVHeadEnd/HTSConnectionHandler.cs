@@ -324,23 +324,14 @@ namespace TVHeadEnd
         }
 
         /// <summary>
-        /// Turns an image reference from an HTSP message into an absolute URL on the TVHeadend
-        /// HTTP endpoint, when the image is served by TVHeadend.
+        /// Resolves an image reference from an HTSP message to a TVHeadend imagecache URL without
+        /// credentials. Depending on the HTSP version the server sends an absolute URL, a
+        /// root-relative <c>/imagecache/N</c> or a relative <c>imagecache/N</c> path.
         /// </summary>
-        /// <remarks>
-        /// TVHeadend's imagecache references are version dependent: below the per-field
-        /// threshold the server sends an absolute <c>http://</c> URL, between HTSP v8 and v14
-        /// a root-relative <c>/imagecache/N</c> path, and from v15 on a relative
-        /// <c>imagecache/N</c> path. EPG providers may also supply an absolute URL directly.
-        /// Relative references are resolved against the configured TVHeadend HTTP endpoint.
-        /// The returned URL carries no credentials: images served by TVHeadend need
-        /// authentication that Jellyfin cannot send, so the caller downloads them with
-        /// <see cref="GetCredential"/>.
-        /// </remarks>
         /// <param name="image">The raw image value from an HTSP message.</param>
-        /// <param name="uri">The image URL on the TVHeadend server.</param>
-        /// <returns><c>true</c> when the image is served by TVHeadend; <c>false</c> for an empty
-        /// reference or an absolute URL on another host, which can be used as it is.</returns>
+        /// <param name="uri">The imagecache URL.</param>
+        /// <returns><c>false</c> for anything that is not TVHeadend's imagecache, such as an
+        /// absolute URL on another host; the credentials must only be sent to the imagecache.</returns>
         public bool TryGetServerImageUri(string? image, [NotNullWhen(true)] out Uri? uri)
         {
             uri = null;
@@ -353,49 +344,24 @@ namespace TVHeadEnd
 
             lock (_lock)
             {
-                if (Uri.TryCreate(image, UriKind.Absolute, out Uri? absolute)
-                    && (absolute.Scheme == Uri.UriSchemeHttp || absolute.Scheme == Uri.UriSchemeHttps))
-                {
-                    if (!string.Equals(absolute.Host, _tvhServerName, StringComparison.OrdinalIgnoreCase)
-                        || absolute.Port != _httpPort)
-                    {
-                        return false;
-                    }
-
-                    // Drop any user:password the server or an older plugin version put in.
-                    uri = new UriBuilder(absolute) { UserName = string.Empty, Password = string.Empty }.Uri;
-                }
-                else if (!Uri.TryCreate(
-                    "http://" + _tvhServerName + ":" + _httpPort + _webRoot + "/" + image.TrimStart('/'),
-                    UriKind.Absolute,
-                    out uri))
+                var server = new Uri("http://" + _tvhServerName + ":" + _httpPort + _webRoot + "/");
+                if (!Uri.TryCreate(server, image.TrimStart('/'), out Uri? candidate))
                 {
                     return false;
                 }
 
-                // The credentials go only to TVHeadend's imagecache: image references come from
-                // EPG data, and anything else on the server (the API) must not be requested with them.
-                if (!IsImageCachePath(uri, _webRoot))
+                string prefix = _webRoot + "/imagecache/";
+                string id = candidate.AbsolutePath.StartsWith(prefix, StringComparison.Ordinal) ? candidate.AbsolutePath[prefix.Length..] : string.Empty;
+                if (!string.Equals(candidate.Host, server.Host, StringComparison.OrdinalIgnoreCase) || candidate.Port != server.Port
+                    || candidate.Query.Length > 0 || id.Length == 0 || !id.All(char.IsAsciiDigit))
                 {
-                    uri = null;
                     return false;
                 }
 
+                // Rebuilt from the configured server, which also drops any user:password in the reference.
+                uri = new Uri(server, "imagecache/" + id);
                 return true;
             }
-        }
-
-        private static bool IsImageCachePath(Uri uri, string webRoot)
-        {
-            const string Prefix = "/imagecache/";
-            string path = uri.AbsolutePath;
-            if (uri.Query.Length > 0 || !path.StartsWith(webRoot + Prefix, StringComparison.Ordinal))
-            {
-                return false;
-            }
-
-            string id = path[(webRoot.Length + Prefix.Length)..];
-            return id.Length > 0 && id.All(char.IsAsciiDigit);
         }
 
         /// <summary>

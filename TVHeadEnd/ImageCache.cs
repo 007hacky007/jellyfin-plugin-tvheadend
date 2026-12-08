@@ -1,193 +1,187 @@
 using System;
-using System.Collections.Concurrent;
-using System.Globalization;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using MediaBrowser.Common.Configuration;
 using Microsoft.Extensions.Logging;
-using TVHeadEnd.Helper;
 
 namespace TVHeadEnd
 {
     /// <summary>
-    /// Downloads images served by TVHeadend and keeps them on local disk.
+    /// Downloads images served by TVHeadend to local files.
     /// </summary>
     /// <remarks>
-    /// TVHeadend's imagecache needs the same credentials as the API, usually with Digest
-    /// authentication. Jellyfin fetches remote images without any credentials (it ignores
-    /// user:password in a URL), so the plugin downloads them itself and hands Jellyfin a local
-    /// file path. The file name contains a hash of the content: a changed image gets a new path,
-    /// which makes Jellyfin pick it up on the next guide refresh.
+    /// Jellyfin fetches remote images without credentials (it ignores user:password in a URL),
+    /// so TVHeadend answers 401. The plugin downloads them itself and hands Jellyfin a local path.
+    /// The file name contains a hash of the content, so a changed image gets a new path, which is
+    /// what makes Jellyfin replace its cached copies.
     /// </remarks>
     public sealed class ImageCache : IDisposable
     {
         private const int MaxImageBytes = 10 * 1024 * 1024;
 
-        private static readonly TimeSpan _maxAge = TimeSpan.FromHours(20);
-        private static readonly TimeSpan _requestTimeout = TimeSpan.FromSeconds(15);
-
         private readonly ILogger<ImageCache> _logger;
         private readonly string _directory;
-        private readonly HttpMessageHandler? _testHandler;
-        private readonly ConcurrentDictionary<string, Lazy<Task<string?>>> _pending = new(StringComparer.Ordinal);
-        private readonly object _clientLock = new object();
+        private readonly HttpClient _client;
 
-        private HttpClient? _client;
-
-        /// <summary>
-        /// Initializes a new instance of the <see cref="ImageCache"/> class in Jellyfin's data folder.
-        /// </summary>
-        /// <param name="logger">The logger.</param>
-        /// <param name="applicationPaths">Jellyfin's application paths.</param>
         public ImageCache(ILogger<ImageCache> logger, IApplicationPaths applicationPaths)
-            : this(logger, Path.Combine(applicationPaths.DataPath, "tvheadend", "images"), null)
+            : this(
+                logger,
+                Path.Combine(applicationPaths.DataPath, "tvheadend", "images"),
+                new SocketsHttpHandler { AllowAutoRedirect = false, ConnectTimeout = TimeSpan.FromSeconds(10) })
         {
         }
 
-        /// <summary>
-        /// Initializes a new instance of the <see cref="ImageCache"/> class.
-        /// </summary>
-        /// <param name="logger">The logger.</param>
-        /// <param name="directory">The folder the images are stored in.</param>
-        /// <param name="handler">An HTTP handler to use instead of the default one (tests).</param>
-        public ImageCache(ILogger<ImageCache> logger, string directory, HttpMessageHandler? handler)
+        public ImageCache(ILogger<ImageCache> logger, string directory, HttpMessageHandler handler)
         {
             _logger = logger;
             _directory = directory;
-            _testHandler = handler;
+            _client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = MaxImageBytes };
         }
 
         /// <summary>
-        /// Returns the local path of the image at <paramref name="uri"/>, downloading it when the
-        /// cached copy is missing or older than about a day.
+        /// Downloads the image and returns its local path.
         /// </summary>
         /// <param name="uri">The image URL, without credentials.</param>
         /// <param name="credential">The TVHeadend credentials.</param>
         /// <param name="cancellationToken">The cancellation token.</param>
-        /// <returns>The local file path, or <c>null</c> when the image could not be fetched and no older copy exists.</returns>
-        public Task<string?> GetLocalPathAsync(Uri uri, NetworkCredential credential, CancellationToken cancellationToken)
+        /// <returns>The local path; the previous copy if the download failed; <c>null</c> if there is none.</returns>
+        public async Task<string?> GetLocalPathAsync(Uri uri, NetworkCredential credential, CancellationToken cancellationToken)
         {
             ArgumentNullException.ThrowIfNull(uri);
             ArgumentNullException.ThrowIfNull(credential);
 
             string key = Hash(Encoding.UTF8.GetBytes(uri.AbsoluteUri), 16);
-            var lazy = _pending.GetOrAdd(key, k => new Lazy<Task<string?>>(() => FetchAsync(k, uri, credential, cancellationToken)));
-            return lazy.Value.ContinueWith(
-                t =>
-                {
-                    _pending.TryRemove(new System.Collections.Generic.KeyValuePair<string, Lazy<Task<string?>>>(key, lazy));
-                    return t;
-                },
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default).Unwrap();
-        }
-
-        /// <inheritdoc />
-        public void Dispose()
-        {
-            lock (_clientLock)
+            string? previous = Directory.Exists(_directory) ? Directory.EnumerateFiles(_directory, key + "-*.*").FirstOrDefault() : null;
+            try
             {
-                _client?.Dispose();
-                _client = null;
+                using var response = await GetAsync(uri, credential, cancellationToken).ConfigureAwait(false);
+                byte[] data = response.IsSuccessStatusCode
+                    ? await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false)
+                    : Array.Empty<byte>();
+                string extension = ExtensionFor(data);
+                if (extension.Length == 0)
+                {
+                    _logger.LogWarning("[TVHclient] ImageCache: no image at {Url} (HTTP {Status})", uri, (int)response.StatusCode);
+                    return previous;
+                }
+
+                string path = Path.Combine(_directory, key + "-" + Hash(data, 8) + extension);
+                if (!string.Equals(path, previous, StringComparison.Ordinal))
+                {
+                    Directory.CreateDirectory(_directory);
+                    string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    await File.WriteAllBytesAsync(temp, data, cancellationToken).ConfigureAwait(false);
+                    File.Move(temp, path, true);
+                    if (previous != null)
+                    {
+                        File.Delete(previous);
+                    }
+                }
+
+                return path;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogWarning("[TVHclient] ImageCache: cannot fetch {Url}: {Message}", uri, ex.Message);
+                return previous;
             }
         }
 
-        private static string Hash(byte[] data, int length)
-        {
-            return Convert.ToHexString(SHA256.HashData(data))[..length].ToLowerInvariant();
-        }
+        public void Dispose() => _client.Dispose();
+
+        private static string Hash(byte[] data, int length) => Convert.ToHexString(SHA256.HashData(data))[..length].ToLowerInvariant();
 
         /// <summary>
-        /// Picks the file extension from the image data itself.
+        /// Only raster formats recognised by their magic bytes are stored, whatever the server's
+        /// Content-Type says: the files are served from Jellyfin's origin, where an SVG or a
+        /// mislabelled HTML page could run script.
         /// </summary>
-        /// <remarks>
-        /// Only raster formats recognised by their magic bytes are accepted, whatever the server
-        /// claims in Content-Type: the files are served from Jellyfin's origin, so an SVG (which can
-        /// carry script) or a mislabelled HTML page must never be stored.
-        /// </remarks>
-        private static string ExtensionFor(byte[] data)
+        private static string ExtensionFor(byte[] d)
         {
-            if (data.Length >= 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
-                && data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A)
+            if (d.Length >= 8 && d.AsSpan(0, 8).SequenceEqual(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }))
             {
                 return ".png";
             }
 
-            if (data.Length >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
+            if (d.Length >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF)
             {
                 return ".jpg";
             }
 
-            if (data.Length >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8')
+            if (d.Length >= 6 && d.AsSpan(0, 4).SequenceEqual("GIF8"u8))
             {
                 return ".gif";
             }
 
-            if (data.Length >= 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
-                && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P')
+            if (d.Length >= 12 && d.AsSpan(0, 4).SequenceEqual("RIFF"u8) && d.AsSpan(8, 4).SequenceEqual("WEBP"u8))
             {
                 return ".webp";
-            }
-
-            if (data.Length >= 14 && data[0] == 'B' && data[1] == 'M')
-            {
-                return ".bmp";
             }
 
             return string.Empty;
         }
 
-        private string? FindCached(string key)
+        /// <summary>
+        /// Answers an MD5 Digest challenge (RFC 7616). .NET's own Digest support cannot be used:
+        /// it rejects TVHeadend's challenge because TVHeadend sends qop=auth without quotes.
+        /// </summary>
+        private static string Digest(string challenge, NetworkCredential credential, string path)
         {
-            if (!Directory.Exists(_directory))
+            var fields = Regex.Matches(challenge, "(\\w+)=(?:\"([^\"]*)\"|([^,\\s]*))")
+                .ToDictionary(m => m.Groups[1].Value.ToLowerInvariant(), m => m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value);
+            string realm = fields.GetValueOrDefault("realm", string.Empty);
+            string nonce = fields.GetValueOrDefault("nonce", string.Empty);
+            string cnonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+            string ha1 = Md5(credential.UserName + ":" + realm + ":" + credential.Password);
+            string ha2 = Md5("GET:" + path);
+            bool qop = fields.ContainsKey("qop");
+            string response = qop
+                ? Md5(ha1 + ":" + nonce + ":00000001:" + cnonce + ":auth:" + ha2)
+                : Md5(ha1 + ":" + nonce + ":" + ha2);
+
+            string header = $"username=\"{credential.UserName}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{path}\", response=\"{response}\"";
+            if (qop)
             {
-                return null;
+                header += $", qop=auth, nc=00000001, cnonce=\"{cnonce}\"";
             }
 
-            return Directory.EnumerateFiles(_directory, key + "-*")
-                .Where(f => !f.EndsWith(".tmp", StringComparison.Ordinal))
-                .OrderByDescending(File.GetLastWriteTimeUtc)
-                .FirstOrDefault();
+            return fields.TryGetValue("opaque", out string? opaque) ? header + $", opaque=\"{opaque}\"" : header;
         }
 
-        private HttpClient GetClient()
+#pragma warning disable CA5351 // HTTP Digest authentication is defined over MD5.
+        private static string Md5(string value) => Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+#pragma warning restore CA5351
+
+        private async Task<HttpResponseMessage> GetAsync(Uri uri, NetworkCredential credential, CancellationToken cancellationToken)
         {
-            lock (_clientLock)
+            var response = await _client.GetAsync(uri, cancellationToken).ConfigureAwait(false);
+            AuthenticationHeaderValue? authorization = null;
+            if (response.StatusCode == HttpStatusCode.Unauthorized)
             {
-                // No Credentials on the handler: its Digest support cannot parse TVHeadend's
-                // challenge, so SendAuthenticatedAsync answers 401 responses itself.
-                _client ??= new HttpClient(
-                    _testHandler ?? new SocketsHttpHandler
-                    {
-                        ConnectTimeout = TimeSpan.FromSeconds(10),
-                        AllowAutoRedirect = false,
-                    },
-                    _testHandler is null)
+                foreach (var challenge in response.Headers.WwwAuthenticate)
                 {
-                    Timeout = _requestTimeout,
-                    MaxResponseContentBufferSize = MaxImageBytes
-                };
-                return _client;
-            }
-        }
+                    if (string.Equals(challenge.Scheme, "Digest", StringComparison.OrdinalIgnoreCase))
+                    {
+                        authorization = new AuthenticationHeaderValue("Digest", Digest(challenge.Parameter ?? string.Empty, credential, uri.PathAndQuery));
+                        break;
+                    }
 
-        private async Task<HttpResponseMessage> SendAuthenticatedAsync(Uri uri, NetworkCredential credential, CancellationToken cancellationToken)
-        {
-            var client = GetClient();
-            var response = await client.GetAsync(uri, cancellationToken).ConfigureAwait(false);
-            if (response.StatusCode != HttpStatusCode.Unauthorized)
-            {
-                return response;
+                    if (string.Equals(challenge.Scheme, "Basic", StringComparison.OrdinalIgnoreCase))
+                    {
+                        authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(credential.UserName + ":" + credential.Password)));
+                    }
+                }
             }
 
-            var authorization = HttpAuthentication.Answer(response.Headers.WwwAuthenticate, credential, "GET", uri);
             if (authorization is null)
             {
                 return response;
@@ -196,93 +190,7 @@ namespace TVHeadEnd
             response.Dispose();
             using var request = new HttpRequestMessage(HttpMethod.Get, uri);
             request.Headers.Authorization = authorization;
-            return await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        }
-
-        private async Task<string?> FetchAsync(string key, Uri uri, NetworkCredential credential, CancellationToken cancellationToken)
-        {
-            string? cached = FindCached(key);
-            if (cached != null && DateTime.UtcNow - File.GetLastWriteTimeUtc(cached) < _maxAge)
-            {
-                return cached;
-            }
-
-            try
-            {
-                using var response = await SendAuthenticatedAsync(uri, credential, cancellationToken).ConfigureAwait(false);
-                if (!response.IsSuccessStatusCode)
-                {
-                    _logger.LogWarning(
-                        "[TVHclient] ImageCache: {Url} returned {Status}{Fallback}",
-                        uri,
-                        (int)response.StatusCode,
-                        cached is null ? string.Empty : ", keeping the cached copy");
-                    return cached;
-                }
-
-                byte[] data = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
-                string extension = ExtensionFor(data);
-                if (data.Length == 0 || extension.Length == 0)
-                {
-                    _logger.LogWarning(
-                        "[TVHclient] ImageCache: {Url} did not return an image ({Type}, {Length} bytes)",
-                        uri,
-                        response.Content.Headers.ContentType?.MediaType,
-                        data.Length);
-                    return cached;
-                }
-
-                string path = Path.Combine(_directory, key + "-" + Hash(data, 8) + extension);
-                if (string.Equals(path, cached, StringComparison.Ordinal))
-                {
-                    File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
-                    return path;
-                }
-
-                Directory.CreateDirectory(_directory);
-                string temp = path + "." + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture) + ".tmp";
-                await File.WriteAllBytesAsync(temp, data, cancellationToken).ConfigureAwait(false);
-                File.Move(temp, path, true);
-
-                if (cached != null)
-                {
-                    // The new path reaches Jellyfin in the same refresh, so the old file is no longer used.
-                    TryDelete(cached);
-                }
-
-                return path;
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-#pragma warning disable CA1031 // A missing logo must never fail the guide refresh.
-            catch (Exception ex)
-#pragma warning restore CA1031
-            {
-                _logger.LogWarning(
-                    "[TVHclient] ImageCache: cannot fetch {Url}: {Message}{Fallback}",
-                    uri,
-                    ex.Message,
-                    cached is null ? string.Empty : ", keeping the cached copy");
-                return cached;
-            }
-        }
-
-        private void TryDelete(string path)
-        {
-            try
-            {
-                File.Delete(path);
-            }
-            catch (IOException ex)
-            {
-                _logger.LogDebug(ex, "[TVHclient] ImageCache: cannot delete {Path}", path);
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                _logger.LogDebug(ex, "[TVHclient] ImageCache: cannot delete {Path}", path);
-            }
+            return await _client.SendAsync(request, cancellationToken).ConfigureAwait(false);
         }
     }
 }
