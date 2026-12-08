@@ -41,8 +41,11 @@ namespace TVHeadEnd
 
         private readonly ILogger<LiveTvService> _logger;
 
-        public LiveTvService(ILoggerFactory loggerFactory, IMediaEncoder mediaEncoder, HTSConnectionHandler connectionHandler)
+        private readonly ImageCache _imageCache;
+
+        public LiveTvService(ILoggerFactory loggerFactory, IMediaEncoder mediaEncoder, HTSConnectionHandler connectionHandler, ImageCache imageCache)
         {
+            _imageCache = imageCache;
             // System.Diagnostics.StackTrace t = new System.Diagnostics.StackTrace();
             _logger = loggerFactory.CreateLogger<LiveTvService>();
             _logger.LogDebug("LiveTvService()");
@@ -238,6 +241,23 @@ namespace TVHeadEnd
             await SendMutationAsync(deleteRecordingMessage, nameof(DeleteRecordingAsync), cancellationToken).ConfigureAwait(false);
         }
 
+        /// <summary>
+        /// Downloads an image served by TVHeadend into the local image cache.
+        /// </summary>
+        /// <param name="image">The raw image reference from TVHeadend.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The local file path, or <c>null</c> when the image is not served by
+        /// TVHeadend or could not be fetched.</returns>
+        private async Task<string?> GetLocalImageAsync(string? image, CancellationToken cancellationToken)
+        {
+            if (!_htsConnectionHandler.TryGetServerImageUri(image, out Uri? uri))
+            {
+                return null;
+            }
+
+            return await _imageCache.GetLocalPathAsync(uri, _htsConnectionHandler.GetCredential(), cancellationToken).ConfigureAwait(false);
+        }
+
         public async Task<IEnumerable<ChannelInfo>> GetChannelsAsync(CancellationToken cancellationToken)
         {
             // Jellyfin treats the returned list as the complete lineup and deletes every
@@ -257,13 +277,36 @@ namespace TVHeadEnd
             cancellationToken.ThrowIfCancellationRequested();
             var list = twtRes.Result.ToList();
 
-            foreach (var channel in list)
-            {
-                if (string.IsNullOrEmpty(channel.ImageUrl))
+            await Parallel.ForEachAsync(
+                list,
+                new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = cancellationToken },
+                async (channel, token) =>
                 {
-                    channel.ImageUrl = _htsConnectionHandler.GetChannelImageUrl(channel.Id);
-                }
-            }
+                    string? icon = string.IsNullOrEmpty(channel.ImageUrl)
+                        ? _htsConnectionHandler.GetChannelIcon(channel.Id)
+                        : channel.ImageUrl;
+                    string? localPath = await GetLocalImageAsync(icon, token).ConfigureAwait(false);
+                    if (localPath != null)
+                    {
+                        // ImageUrl is what Jellyfin compares against the stored image to detect a
+                        // change, so it carries the local path too.
+                        channel.ImagePath = localPath;
+                        channel.ImageUrl = localPath;
+                        channel.HasImage = true;
+                    }
+                    else if (_htsConnectionHandler.TryGetServerImageUri(icon, out _))
+                    {
+                        // A TVHeadend URL Jellyfin cannot authenticate against: better no logo
+                        // than a request that fails on every view.
+                        channel.ImageUrl = null;
+                        channel.HasImage = false;
+                    }
+                    else
+                    {
+                        channel.ImageUrl = icon;
+                        channel.HasImage = !string.IsNullOrEmpty(icon);
+                    }
+                }).ConfigureAwait(false);
 
             cancellationToken.ThrowIfCancellationRequested();
             return list;
@@ -543,8 +586,18 @@ namespace TVHeadEnd
             // instead of absolute URLs, so they have to be resolved against the TVH endpoint.
             foreach (var program in programs)
             {
-                program.ImageUrl = _htsConnectionHandler.ResolveImageUrl(program.ImageUrl);
-                program.HasImage = !string.IsNullOrEmpty(program.ImageUrl);
+                string? localPath = await GetLocalImageAsync(program.ImageUrl, cancellationToken).ConfigureAwait(false);
+                if (localPath != null)
+                {
+                    program.ImagePath = localPath;
+                    program.ImageUrl = null;
+                }
+                else if (_htsConnectionHandler.TryGetServerImageUri(program.ImageUrl, out _))
+                {
+                    program.ImageUrl = null;
+                }
+
+                program.HasImage = !string.IsNullOrEmpty(program.ImagePath) || !string.IsNullOrEmpty(program.ImageUrl);
             }
 
             cancellationToken.ThrowIfCancellationRequested();

@@ -295,7 +295,7 @@ public class ConnectionTests
         await using var server = new Peer { Reject = true };
         Configure(server.Port);
         using var handler = new HTSConnectionHandler(NullLoggerFactory.Instance);
-        var service = new LiveTvService(NullLoggerFactory.Instance, null!, handler);
+        var service = new LiveTvService(NullLoggerFactory.Instance, null!, handler, NewImageCache());
         handler.SetLiveTvService(service);
         var recordings = new RecordingsChannel(NullLoggerFactory.Instance, handler);
 
@@ -313,7 +313,7 @@ public class ConnectionTests
         await using var server = new Peer();
         Configure(server.Port);
         using var handler = new HTSConnectionHandler(NullLoggerFactory.Instance);
-        var service = new LiveTvService(NullLoggerFactory.Instance, null!, handler);
+        var service = new LiveTvService(NullLoggerFactory.Instance, null!, handler, NewImageCache());
 
         // Jellyfin deletes its recording entry and answers 204 on a normal return, so a
         // reply without success (or with an error) must throw.
@@ -350,7 +350,7 @@ public class ConnectionTests
         await using var server = new Peer { CloseOnEvents = true };
         Configure(server.Port);
         using var handler = new HTSConnectionHandler(NullLoggerFactory.Instance);
-        var service = new LiveTvService(NullLoggerFactory.Instance, null!, handler);
+        var service = new LiveTvService(NullLoggerFactory.Instance, null!, handler, NewImageCache());
         var error = await Assert.ThrowsAnyAsync<Exception>(() => service.GetProgramsAsync("1", DateTime.UtcNow, DateTime.UtcNow.AddHours(1), CancellationToken.None).WaitAsync(Deadline));
         Assert.IsNotType<TimeoutException>(error);
     }
@@ -361,7 +361,7 @@ public class ConnectionTests
         await using var server = new Peer { IgnoreEvents = true };
         Configure(server.Port);
         using var handler = new HTSConnectionHandler(NullLoggerFactory.Instance);
-        var service = new LiveTvService(NullLoggerFactory.Instance, null!, handler);
+        var service = new LiveTvService(NullLoggerFactory.Instance, null!, handler, NewImageCache());
         var request = service.GetProgramsAsync("1", DateTime.UtcNow, DateTime.UtcNow.AddHours(1), CancellationToken.None);
         await server.EventsRequested.Task.WaitAsync(Deadline);
         var connection = await CurrentConnection(handler);
@@ -466,7 +466,7 @@ public class ConnectionTests
         await using var server = new Peer { RejectEvents = true };
         Configure(server.Port);
         using var handler = new HTSConnectionHandler(NullLoggerFactory.Instance);
-        var service = new LiveTvService(NullLoggerFactory.Instance, null!, handler);
+        var service = new LiveTvService(NullLoggerFactory.Instance, null!, handler, NewImageCache());
         var error = await Assert.ThrowsAnyAsync<Exception>(() => service.GetProgramsAsync("1", DateTime.UtcNow, DateTime.UtcNow.AddHours(1), CancellationToken.None).WaitAsync(Deadline));
         Assert.IsNotType<TimeoutException>(error);
         Assert.Equal(0, handler.WaitForInitialLoad(CancellationToken.None));
@@ -549,6 +549,8 @@ public class ConnectionTests
             .GetMethod("BuildSnapshotAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
             .MakeGenericMethod(typeof(ChannelInfo)).Invoke(handler, [build, token])!;
     }
+
+    private static ImageCache NewImageCache() => new(NullLogger<ImageCache>.Instance, Path.Combine(Path.GetTempPath(), "tvh-image-tests-" + Guid.NewGuid().ToString("N")), null);
 
     private static HTSConnectionAsync NewConnection() => new(new Listener(), "test", "1", NullLoggerFactory.Instance);
 

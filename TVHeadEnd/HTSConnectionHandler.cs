@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -322,32 +323,68 @@ namespace TVHeadEnd
         }
 
         /// <summary>
-        /// Turns an image reference from an HTSP message into an absolute URL.
+        /// Turns an image reference from an HTSP message into an absolute URL on the TVHeadend
+        /// HTTP endpoint, when the image is served by TVHeadend.
         /// </summary>
         /// <remarks>
         /// TVHeadend's imagecache references are version dependent: below the per-field
         /// threshold the server sends an absolute <c>http://</c> URL, between HTSP v8 and v14
         /// a root-relative <c>/imagecache/N</c> path, and from v15 on a relative
         /// <c>imagecache/N</c> path. EPG providers may also supply an absolute URL directly.
-        /// Anything that is not already absolute is resolved against the configured TVHeadend
-        /// HTTP endpoint, so every negotiated protocol version yields a usable URL.
+        /// Relative references are resolved against the configured TVHeadend HTTP endpoint.
+        /// The returned URL carries no credentials: images served by TVHeadend need
+        /// authentication that Jellyfin cannot send, so the caller downloads them with
+        /// <see cref="GetCredential"/>.
         /// </remarks>
         /// <param name="image">The raw image value from an HTSP message.</param>
-        /// <returns>An absolute URL, or <c>null</c> when no image was supplied.</returns>
-        public string? ResolveImageUrl(string? image)
+        /// <param name="uri">The image URL on the TVHeadend server.</param>
+        /// <returns><c>true</c> when the image is served by TVHeadend; <c>false</c> for an empty
+        /// reference or an absolute URL on another host, which can be used as it is.</returns>
+        public bool TryGetServerImageUri(string? image, [NotNullWhen(true)] out Uri? uri)
         {
+            uri = null;
             if (string.IsNullOrEmpty(image))
             {
-                return null;
+                return false;
             }
 
-            if (image.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-                || image.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            StartConnectionLoop();
+
+            lock (_lock)
             {
-                return image;
-            }
+                if (Uri.TryCreate(image, UriKind.Absolute, out Uri? absolute)
+                    && (absolute.Scheme == Uri.UriSchemeHttp || absolute.Scheme == Uri.UriSchemeHttps))
+                {
+                    if (!string.Equals(absolute.Host, _tvhServerName, StringComparison.OrdinalIgnoreCase)
+                        || absolute.Port != _httpPort)
+                    {
+                        return false;
+                    }
 
-            return GetAuthenticatedUrl(image);
+                    // Drop any user:password the server or an older plugin version put in.
+                    uri = new UriBuilder(absolute) { UserName = string.Empty, Password = string.Empty }.Uri;
+                    return true;
+                }
+
+                return Uri.TryCreate(
+                    "http://" + _tvhServerName + ":" + _httpPort + _webRoot + "/" + image.TrimStart('/'),
+                    UriKind.Absolute,
+                    out uri);
+            }
+        }
+
+        /// <summary>
+        /// Gets the configured TVHeadend credentials for HTTP requests the plugin makes itself.
+        /// </summary>
+        /// <returns>The credentials.</returns>
+        public NetworkCredential GetCredential()
+        {
+            StartConnectionLoop();
+
+            lock (_lock)
+            {
+                return new NetworkCredential(_userName, _password);
+            }
         }
 
         /// <summary>
@@ -369,13 +406,11 @@ namespace TVHeadEnd
             }
         }
 
-        public string? GetChannelImageUrl(string channelId)
+        public string? GetChannelIcon(string channelId)
         {
             Init();
 
-            _logger.LogDebug("[TVHclient] HTSConnectionHandler.GetChannelImage: channelId: {Id}", channelId);
-
-            return ResolveImageUrl(_channelDataHelper.GetChannelIcon4ChannelId(channelId));
+            return _channelDataHelper.GetChannelIcon4ChannelId(channelId);
         }
 
         public Dictionary<string, string> GetHeaders()
